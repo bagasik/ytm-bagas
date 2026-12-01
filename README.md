@@ -11,12 +11,12 @@ A lightweight Python CLI script to stream and play music from YouTube Music usin
 Журнал: /home/user/sh/ytm/log/ytm.log
 
 3. Описания доступных команд:
-  ytm start URL            Запустить трек или плейлист
-  ytm start URL --shuffle  Запустить плейлист вперемешку
-  ytm shuffle              Перемешать оставшиеся треки
-  ytm pause                Пауза / продолжить
-  ytm play                 Продолжить воспроизведение
-  ytm next                 Следующий трек
-  ytm prev                 Предыдущий трек
-  ytm stop                 Остановить плеер
-  ytm status               Что сейчас играет
+  - ytm start URL            Запустить трек или плейлист
+  - ytm start URL --shuffle  Запустить плейлист вперемешку
+  - ytm shuffle              Перемешать оставшиеся треки
+  - ytm pause                Пауза / продолжить
+  - ytm play                 Продолжить воспроизведение
+  - ytm next                 Следующий трек
+  - ytm prev                 Предыдущий трек
+  - ytm stop                 Остановить плеер
+  - ytm status               Что сейчас играет
