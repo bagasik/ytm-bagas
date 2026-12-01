@@ -4,7 +4,7 @@ A lightweight Python CLI script to stream and play music from YouTube Music usin
 
 1. Забираем куки youtube у себя с браузера и сохраняем .config/ytm/mpv_cookie.txt  
 
-2. Запускаем ytm start "https://music.youtube.com/watch?v=<example>&list=<example>"  
+2. Запускаем ytm start "https://music.youtube.com/watch?v=11111&list=11111"  
 Запускаю YouTube Music...  
 Плеер запущен! Первый трек загружается...  
 Команды: pause, play, next, prev, shuffle, stop, status  
