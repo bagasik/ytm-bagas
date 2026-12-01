@@ -2,7 +2,6 @@
 A lightweight Python CLI script to stream and play music from YouTube Music using mpv.  
 Легковесный Python-скрипт с интерфейсом командной строки (CLI) для потокового воспроизведения музыки из YouTube Music с помощью mpv.
 
-    
 <pre>  
 YouTube Music CLI без пауз между треками.  
   
@@ -13,8 +12,7 @@ yt_dlp, куки читаются один раз) и кладёт в плейл
   
 При старте сначала запускается трек из ссылки (v=...), а список  
 плейлиста загружается уже во время воспроизведения.  
-</pre> 
-
+</pre>
   
 1. Забираем куки youtube у себя с браузера и сохраняем .config/ytm/mpv_cookie.txt  
 
