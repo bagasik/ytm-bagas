@@ -1,5 +1,5 @@
 # ytm-bagas
-A lightweight Python CLI script to stream and play music from YouTube Music using mpv.
+A lightweight Python CLI script to stream and play music from YouTube Music using mpv.  
 Легковесный Python-скрипт с интерфейсом командной строки (CLI) для потокового воспроизведения музыки из YouTube Music с помощью mpv.
 
 1. Забираем куки youtube у себя с браузера и сохраняем .config/ytm/mpv_cookie.txt  
