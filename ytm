@@ -1,0 +1,668 @@
+#!/usr/bin/env python3
+"""
+YouTube Music CLI без пауз между треками.
+
+Ссылки на аудио заранее получает фоновый процесс (один экземпляр
+yt_dlp, куки читаются один раз) и кладёт в плейлист mpv уже готовые
+прямые адреса. Пока играет текущий трек, следующие уже разрешены,
+а mpv (--prefetch-playlist) заранее открывает следующий поток.
+
+При старте сначала запускается трек из ссылки (v=...), а список
+плейлиста загружается уже во время воспроизведения.
+"""
+
+import os
+import sys
+import json
+import time
+import random
+import select
+import socket
+import shutil
+import subprocess
+from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+
+import yt_dlp
+
+# Пути
+COOKIES_FILE = Path.home() / ".config/ytm/mpv_cookie.txt"
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+LOG_DIR = SCRIPT_DIR / "log"
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+LOG_FILE = LOG_DIR / "ytm.log"
+MPV_LOG_FILE = LOG_DIR / "mpv.log"
+
+RUNTIME_DIR = Path(
+    os.environ.get("XDG_RUNTIME_DIR")
+    or (Path.home() / ".cache/ytm-player")
+)
+
+RUNTIME_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+SOCKET_PATH = RUNTIME_DIR / "ytm-mpv.sock"
+SHUFFLE_REQUEST = RUNTIME_DIR / "ytm-shuffle.request"
+
+MPV = shutil.which("mpv")
+
+# Предпочитаем Opus (всегда 48 кГц), чтобы все треки были в одном формате.
+AUDIO_FORMAT = "bestaudio[acodec=opus]/bestaudio/best"
+
+# Сетевые настройки yt-dlp.
+# Таймаут 5 с вместо 20: если запрос завис, yt-dlp быстро повторит его.
+SOCKET_TIMEOUT = 5
+# Не запрашивать HLS/DASH-манифесты (manifest.googlevideo.com):
+# для аудио они не нужны, а их загрузка зависала на 20 с.
+SKIP_MANIFESTS = ["hls", "dash"]
+AHEAD = 2           # сколько треков держать готовыми впереди текущего
+POLL_INTERVAL = 0.5
+
+
+# ---------------------------------------------------------------- IPC
+
+def player_alive():
+    """Проверяет доступность MPV IPC."""
+
+    if not SOCKET_PATH.exists():
+        return False
+
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(1)
+            client.connect(str(SOCKET_PATH))
+        return True
+
+    except (OSError, socket.timeout):
+        return False
+
+
+def ipc(command, timeout=3):
+    """Отправляет команду MPV и возвращает ответ (dict).
+
+    mpv шлёт события всем клиентам, поэтому читаем строки,
+    пока не придёт ответ с нашим request_id.
+    """
+
+    payload = json.dumps({"command": command, "request_id": 1}) + "\n"
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(timeout)
+        client.connect(str(SOCKET_PATH))
+        client.sendall(payload.encode())
+
+        reader = client.makefile("r", encoding="utf-8")
+        for line in reader:
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            if message.get("request_id") == 1:
+                return message
+
+    raise OSError("mpv закрыл соединение")
+
+
+def send_command(command):
+    """Команда от пользователя: печатает ошибку, если есть."""
+
+    if not player_alive():
+        print("Плеер не запущен.")
+        return None
+
+    try:
+        result = ipc(command)
+        if result.get("error") != "success":
+            print("Ошибка MPV:", result.get("error"))
+        return result
+
+    except (OSError, ValueError) as error:
+        print(f"Ошибка IPC: {error}")
+        return None
+
+
+def get_prop(name, default=None):
+    result = ipc(["get_property", name])
+    if result.get("error") == "success":
+        return result.get("data")
+    return default
+
+
+# ---------------------------------------------------------- yt-dlp
+
+def log(*parts):
+    with open(LOG_FILE, "a", encoding="utf-8") as fh:
+        print(time.strftime("%H:%M:%S"), *parts, file=fh)
+
+
+def video_id(url):
+    """ID видео из ссылки вида ...watch?v=ID или youtu.be/ID."""
+
+    parsed = urlparse(url)
+    query = parse_qs(parsed.query)
+    if query.get("v"):
+        return query["v"][0]
+    if parsed.netloc.endswith("youtu.be"):
+        return parsed.path.strip("/") or None
+    return None
+
+
+class Resolver:
+    """Список треков и прямые ссылки на аудио.
+
+    Один экземпляр yt_dlp на всю сессию: куки и кэш плеера YouTube
+    не загружаются заново для каждого трека.
+    """
+
+    def __init__(self):
+        base = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "socket_timeout": SOCKET_TIMEOUT,
+            "extractor_args": {"youtube": {"skip": SKIP_MANIFESTS}},
+            "logger": _YdlLogger(),
+        }
+        if COOKIES_FILE.is_file():
+            base["cookiefile"] = str(COOKIES_FILE)
+        else:
+            log("файл куки не найден:", COOKIES_FILE)
+
+        self.ydl_flat = yt_dlp.YoutubeDL({
+            **base,
+            "extract_flat": "in_playlist",
+        })
+        self.ydl_full = yt_dlp.YoutubeDL({
+            **base,
+            "format": AUDIO_FORMAT,
+            "noplaylist": True,
+        })
+
+    def entries(self, url):
+        """Список треков [(url, title, id)] без разрешения ссылок."""
+
+        info = self.ydl_flat.extract_info(url, download=False)
+
+        entries = info.get("entries")
+        if not entries:
+            return [(url, info.get("title"), info.get("id"))]
+
+        result = []
+        for entry in entries:
+            if not entry:
+                continue
+            vid = entry.get("id")
+            link = entry.get("url") or entry.get("webpage_url")
+            if not link and vid:
+                link = "https://music.youtube.com/watch?v=" + vid
+            if link:
+                result.append((link, entry.get("title"), vid))
+        return result
+
+    def stream(self, url):
+        """Прямая ссылка на аудио, название и HTTP-заголовки."""
+
+        info = self.ydl_full.extract_info(url, download=False)
+
+        direct = info.get("url")
+        if not direct and info.get("requested_formats"):
+            direct = info["requested_formats"][0]["url"]
+        if not direct:
+            raise ValueError("yt-dlp не вернул ссылку на поток")
+
+        headers = info.get("http_headers") or {}
+        log(f"  формат {info.get('format_id')}: {info.get('acodec')}, "
+            f"{info.get('asr')} Гц, {info.get('abr')} кбит/с")
+        return direct, info.get("title"), headers
+
+
+class _YdlLogger:
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        log("yt-dlp:", msg)
+
+    def error(self, msg):
+        log("yt-dlp:", msg)
+
+
+# ------------------------------------------------------- фоновый процесс
+
+def mpv_quote(value):
+    """Экранирование значения опции mpv: %длина_в_байтах%значение."""
+    return f"%{len(value.encode('utf-8'))}%{value}"
+
+
+class Player:
+    """Очередь треков и подкладывание их в mpv."""
+
+    def __init__(self, resolver):
+        self.resolver = resolver
+        self.pending = []      # ещё не отданы в mpv: (url, title, id)
+        self.loaded = []       # в том же порядке, что плейлист mpv
+        self.user_agent_set = False
+        self.retried = set()   # треки, которые уже перезапрашивали
+
+    def load(self, item):
+        """Разрешает трек и добавляет в mpv. False, если недоступен."""
+
+        link, title, _ = item
+        try:
+            started = time.monotonic()
+            direct, real_title, headers = self.resolver.stream(link)
+        except Exception as error:  # трек недоступен и т.п.
+            log(f"пропуск {link}: {error}")
+            return False
+
+        title = real_title or title
+        log(f"готов: {title} за {time.monotonic() - started:.1f} с")
+
+        if not self.user_agent_set and headers.get("User-Agent"):
+            ipc(["set_property", "user-agent", headers["User-Agent"]])
+            self.user_agent_set = True
+
+        appended = False
+        if title:
+            # mpv >= 0.38: loadfile <url> <flags> <index> <options>
+            result = ipc(["loadfile", direct, "append-play", -1,
+                          "force-media-title=" + mpv_quote(title)])
+            appended = result.get("error") == "success"
+        if not appended:
+            ipc(["loadfile", direct, "append-play"])
+
+        self.loaded.append(item)
+        return True
+
+    def retry(self, entry_id):
+        """Трек не открылся (узел googlevideo не ответил).
+
+        Получаем для него свежую ссылку и запускаем снова на том же
+        месте плейлиста. Каждый трек перезапрашивается один раз.
+        """
+
+        playlist = get_prop("playlist", []) or []
+        index = next((i for i, entry in enumerate(playlist)
+                      if entry.get("id") == entry_id), None)
+        if index is None or index >= len(self.loaded):
+            return
+
+        item = self.loaded[index]
+        key = item[2] or item[0]
+        if key in self.retried:
+            log(f"трек снова не открылся, пропускаю: {item[0]}")
+            return
+        self.retried.add(key)
+
+        log(f"трек №{index + 1} не открылся, запрашиваю ссылку заново")
+        try:
+            direct, title, _ = self.resolver.stream(item[0])
+        except Exception as error:
+            log(f"пропуск {item[0]}: {error}")
+            return
+
+        command = ["loadfile", direct, "insert-at-play", index]
+        if title:
+            command.append("force-media-title=" + mpv_quote(title))
+        result = ipc(command)
+        if result.get("error") == "success":
+            ipc(["playlist-remove", index + 1])   # старая запись
+        else:
+            log("mpv не смог вставить трек:", result.get("error"))
+
+    def shuffle(self):
+        """Перемешивает всё, что ещё не играло.
+
+        Следующий трек не трогаем: mpv уже заранее открывает его поток
+        (--prefetch-playlist), и удаление этой записи останавливало
+        воспроизведение. Остальные подготовленные треки убираются из
+        плейлиста mpv и перемешиваются вместе с очередью. Сыгранные
+        треки остаются, чтобы работал prev.
+        """
+
+        pos = get_prop("playlist-pos", -1)
+        if pos is None or pos < 0:
+            pos = len(self.loaded) - 1
+
+        count = get_prop("playlist-count", 0) or 0
+        returned = []
+        for index in range(count - 1, pos + 1, -1):
+            ipc(["playlist-remove", index])
+            if index < len(self.loaded):
+                returned.append(self.loaded.pop(index))
+
+        self.pending = returned + self.pending
+        random.shuffle(self.pending)
+        log(f"перемешано: {len(self.pending)} треков впереди")
+
+
+class Events:
+    """Постоянное подключение к mpv для получения событий."""
+
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(str(SOCKET_PATH))
+        self.sock.setblocking(False)
+        self.buffer = b""
+
+    def wait(self, timeout):
+        """Ждёт до timeout секунд и возвращает пришедшие события."""
+
+        select.select([self.sock], [], [], timeout)
+        while True:
+            try:
+                chunk = self.sock.recv(65536)
+            except BlockingIOError:
+                break
+            if not chunk:
+                raise OSError("mpv закрыл соединение")
+            self.buffer += chunk
+
+        *lines, self.buffer = self.buffer.split(b"\n")
+        events = []
+        for line in lines:
+            try:
+                events.append(json.loads(line))
+            except ValueError:
+                pass
+        return events
+
+
+def daemon(url, shuffle=False):
+    """Запускает mpv и подкладывает в него треки заранее."""
+
+    log("старт:", url, "(перемешивание)" if shuffle else "")
+    t0 = time.monotonic()
+
+    command = [
+        MPV,
+        "--no-video",
+        "--no-terminal",
+        "--idle=yes",
+        "--force-window=no",
+        "--ytdl=no",                 # ссылки уже готовы, хук не нужен
+        "--prefetch-playlist=yes",   # заранее открыть следующий поток
+        "--cache=yes",
+        # Если узел googlevideo не отвечает, не ждать дольше 7 с.
+        "--network-timeout=7",
+        # Один выходной формат для всех треков: драйверу не нужно
+        # перенастраиваться при смене трека (44.1 / 48 кГц).
+        "--audio-samplerate=48000",
+        "--log-file=" + str(MPV_LOG_FILE),
+        "--input-ipc-server=" + str(SOCKET_PATH),
+    ]
+
+    mpv = subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    for _ in range(50):
+        if player_alive():
+            break
+        time.sleep(0.1)
+    else:
+        log("mpv не создал IPC-сокет")
+        mpv.kill()
+        return
+
+    try:
+        resolver = Resolver()
+        player = Player(resolver)
+
+        # 1. Сразу играем трек из ссылки, не дожидаясь плейлиста.
+        first_id = video_id(url)
+        if first_id:
+            first = ("https://music.youtube.com/watch?v=" + first_id,
+                     None, first_id)
+            if player.load(first):
+                log(f"первый трек запущен через "
+                    f"{time.monotonic() - t0:.1f} с после старта")
+
+        # 2. Загружаем список плейлиста, пока играет первый трек.
+        started = time.monotonic()
+        queue = resolver.entries(url)
+        log(f"плейлист: {len(queue)} треков "
+            f"за {time.monotonic() - started:.1f} с")
+
+        if player.loaded:
+            queue = [item for item in queue if item[2] != first_id]
+        player.pending = queue
+        if shuffle:
+            random.shuffle(player.pending)
+
+        SHUFFLE_REQUEST.unlink(missing_ok=True)
+        events = Events()
+        failed = []
+
+        while mpv.poll() is None:
+            for entry_id in failed:
+                try:
+                    player.retry(entry_id)
+                except OSError:
+                    raise
+                except Exception as error:
+                    log("ошибка перезапуска трека:", repr(error))
+            failed = []
+
+            if SHUFFLE_REQUEST.exists():
+                SHUFFLE_REQUEST.unlink(missing_ok=True)
+                try:
+                    player.shuffle()
+                except OSError:
+                    raise
+                except Exception as error:
+                    log("ошибка перемешивания:", repr(error))
+
+            count = get_prop("playlist-count", 0) or 0
+            pos = get_prop("playlist-pos", -1)
+            if pos is None:
+                pos = -1
+            idle = get_prop("idle-active", False)
+
+            ahead = count - (pos + 1) if pos >= 0 else 0
+
+            if player.pending and ahead < AHEAD:
+                player.load(player.pending.pop(0))
+                continue   # сразу проверим, не нужен ли ещё трек
+
+            if player.loaded and idle and not player.pending:
+                log("плейлист закончился")
+                ipc(["quit"])
+                break
+
+            if not player.loaded and not player.pending:
+                log("ни одного доступного трека")
+                ipc(["quit"])
+                break
+
+            for event in events.wait(POLL_INTERVAL):
+                if (event.get("event") == "end-file"
+                        and event.get("reason") == "error"):
+                    failed.append(event.get("playlist_entry_id"))
+
+    except (OSError, ValueError) as error:
+        # mpv закрыт командой stop или упал
+        log("завершение:", error)
+    except Exception as error:
+        log("ошибка:", repr(error))
+        try:
+            ipc(["quit"])
+        except OSError:
+            pass
+
+    SHUFFLE_REQUEST.unlink(missing_ok=True)
+
+    try:
+        mpv.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        mpv.kill()
+
+
+# ------------------------------------------------------------ команды
+
+def start_player(url, shuffle=False):
+    """Запускает фоновый процесс с mpv."""
+
+    if not MPV:
+        print("Ошибка: mpv не установлен.")
+        return
+
+    if player_alive():
+        print("Плеер уже работает. Используй: ytm stop")
+        return
+
+    if SOCKET_PATH.exists():
+        SOCKET_PATH.unlink()
+
+    print("Запускаю YouTube Music...")
+
+    args = [sys.executable, str(Path(__file__).resolve()), "_daemon", url]
+    if shuffle:
+        args.append("--shuffle")
+
+    try:
+        # Журнал начинается заново; сюда же попадут ошибки Python.
+        LOG_FILE.write_text("")
+        with open(LOG_FILE, "a") as err:
+            subprocess.Popen(
+                args,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err,
+                start_new_session=True,
+            )
+    except OSError as error:
+        print(f"Ошибка запуска: {error}")
+        return
+
+    for _ in range(50):
+        if player_alive():
+            print("Плеер запущен! Первый трек загружается...")
+            print("Команды: pause, play, next, prev, shuffle, stop, status")
+            print(f"Журнал: {LOG_FILE}")
+            return
+        time.sleep(0.1)
+
+    print(f"MPV не создал IPC-сокет за 5 секунд. Смотри {LOG_FILE}")
+
+
+def request_shuffle():
+    if not player_alive():
+        print("Плеер не запущен.")
+        return
+
+    SHUFFLE_REQUEST.touch()
+    print("Оставшиеся треки будут перемешаны.")
+
+
+def stop_player():
+    """Останавливает MPV (фоновый процесс завершится сам)."""
+
+    if not player_alive():
+        print("Плеер не запущен.")
+        return
+
+    send_command(["quit"])
+    print("Команда остановки отправлена.")
+
+
+def status():
+    if not player_alive():
+        print("Плеер остановлен.")
+        return
+
+    try:
+        title = get_prop("media-title")
+        pos = get_prop("playlist-pos", -1)
+        paused = get_prop("pause", False)
+        buffering = get_prop("paused-for-cache", False)
+        time_pos = get_prop("time-pos")
+        codec = get_prop("audio-codec-name")
+        params = get_prop("audio-out-params") or {}
+        ao = get_prop("current-ao")
+    except (OSError, ValueError):
+        print("Плеер работает.")
+        return
+
+    if not title or pos is None or pos < 0:
+        print("Плеер работает, трек загружается...")
+        return
+
+    state = "пауза" if paused else ("буферизация" if buffering else "играет")
+    print(f"{state}: {title}  (трек №{pos + 1})")
+    if time_pos is not None:
+        print(f"  позиция: {int(time_pos) // 60}:{int(time_pos) % 60:02d}")
+    print(f"  кодек: {codec or '-'}, вывод: {ao or 'нет'}, "
+          f"{params.get('samplerate', '-')} Гц, "
+          f"{params.get('channel-count', '-')} кан.")
+
+
+def help():
+    print("""
+YouTube Music CLI
+
+Использование:
+
+  ytm start URL            Запустить трек или плейлист
+  ytm start URL --shuffle  Запустить плейлист вперемешку
+  ytm shuffle              Перемешать оставшиеся треки
+  ytm pause                Пауза / продолжить
+  ytm play                 Продолжить воспроизведение
+  ytm next                 Следующий трек
+  ytm prev                 Предыдущий трек
+  ytm stop                 Остановить плеер
+  ytm status               Что сейчас играет
+""")
+
+
+def main():
+    if len(sys.argv) < 2:
+        help()
+        return
+
+    action = sys.argv[1].lower()
+    flags = {arg for arg in sys.argv[2:] if arg.startswith("-")}
+    rest = [arg for arg in sys.argv[2:] if not arg.startswith("-")]
+    shuffle = bool(flags & {"--shuffle", "-s"})
+
+    if action == "_daemon":
+        daemon(rest[0], shuffle)
+
+    elif action == "start":
+        url = rest[0] if rest else input("URL: ").strip()
+
+        if url:
+            start_player(url, shuffle)
+
+    elif action == "shuffle":
+        request_shuffle()
+
+    elif action == "pause":
+        send_command(["cycle", "pause"])
+
+    elif action == "play":
+        send_command(["set_property", "pause", False])
+
+    elif action == "next":
+        send_command(["playlist-next"])
+
+    elif action == "prev":
+        send_command(["playlist-prev"])
+
+    elif action == "stop":
+        stop_player()
+
+    elif action == "status":
+        status()
+
+    else:
+        help()
+
+
+if __name__ == "__main__":
+    main()
